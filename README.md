@@ -99,8 +99,11 @@ the file.
    Supervisor ingress session obtained over the **existing authenticated HA websocket**
    (`hass.callWS`), so no access token goes into the dashboard config. On the
    **integration** route it is the proxy path the `koush/ha_scrypted` integration publishes
-   on its sidebar panel, re-read on every connect because the token in it changes whenever
-   that integration reloads.
+   on its sidebar panel, re-read on every connect. Integrations with koush/ha_scrypted #94
+   (in the raphael1688dev fork from 1.0.7) key that path by config entry and need a Home
+   Assistant login, so the card first loads the integration's `session.js` and lets it set
+   a short-lived HttpOnly session cookie over the authenticated HA connection. Older
+   integrations have no such module and key the path by the Scrypted token instead.
 2. Connects `@scrypted/client` against that base URL. Both routes answer `/login` with an
    authorization without being given credentials — the add-on authenticates the ingress
    user, the proxy authenticates server-side — so no Scrypted credentials are needed either.
@@ -389,16 +392,17 @@ belongs in Scrypted's own user management, or in not giving them a Home Assistan
 account — a dashboard card cannot enforce it.
 
 **The integration route depends on another project.** It relies on `koush/ha_scrypted` keeping
-its proxy at `/api/scrypted/<token>/` and publishing it on its sidebar panel. That is a
+its proxy at `/api/scrypted/<key>/` and publishing it on its sidebar panel. That is a
 third-party repository this card does not control, so a change there breaks this route — the
 add-on route is unaffected, the card falls back to it when the proxy cannot be resolved, and
 the error messages name the integration so it is clear whose contract broke.
 
 Two properties of that route to know before choosing it: everything goes through the account
 the integration is configured with, so per-card scoping via `username` / `password` is not
-available; and the proxy view requires no Home Assistant authentication and carries its
-bearer token in the URL path, so it is a second instance of the risk above rather than an
-additional protection.
+available; and any Home Assistant user can use the proxy, so it is a second instance of the
+risk above rather than an additional protection. Integrations before koush/ha_scrypted #94
+were worse: their proxy needed no Home Assistant login at all and carried the Scrypted token
+in its URL path. Update the integration, then change that Scrypted user's password.
 
 **Verify first.** `getDeviceById` / `getDeviceByName` and the exact
 `connectScryptedClient` option set were taken from the current Scrypted sources.

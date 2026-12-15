@@ -110,9 +110,11 @@ export const DESTINATIONS = ['local', 'remote', 'low-resolution'];
 // Not a config option and no longer an exported list: 0.4.0's `connection` key is gone,
 // because the card can read the one fact that decides this for itself.
 
-// What the integration names its panel: `frontend_url_path=f"{DOMAIN}_{token}"` with
+// What the integration names its panel: `frontend_url_path=f"{DOMAIN}_{key}"` with
 // DOMAIN = "scrypted", so the prefix is what identifies a candidate and the remainder
-// is the proxy's path token - which is *not* the bearer token, the two differ.
+// is the proxy's path key. That key was the entry's Scrypted token until the proxy
+// moved to config entry IDs (koush/ha_scrypted #94); it is now the entry ID,
+// lowercased in the panel path.
 const PANEL_PREFIX = 'scrypted_';
 
 // Which add-on the card talks to when `source` names none. Not a guess: measured across
@@ -1147,6 +1149,8 @@ class ScryptedCameraCard extends HTMLElement {
           );
         }
       }
+      // After the fallback above _route reads 'ingress', and the add-on needs no session.
+      if (this._route === 'integration') await this._ensureProxySession(baseUrl);
       // Kept in a variable because withTimeout abandons rather than cancels: this
       // promise may still be connecting and hand back a live client afterwards.
       const connect = connectScryptedClient({
@@ -1464,11 +1468,8 @@ class ScryptedCameraCard extends HTMLElement {
    * proxy authenticates server-side and answers /login with the same fields
    * @scrypted/client validates, so connectScryptedClient() cannot tell the two apart.
    *
-   * Deliberately no Supervisor call, no cookie and no keepalive. The symmetry with
-   * _ingressBaseUrl() invites copying its session machinery across, and there is nothing
-   * to copy it for: that machinery keeps a Supervisor-issued ingress session alive,
-   * while the proxy view authenticates every request with the integration's own bearer
-   * token and requires no session of ours. Its absence is not an oversight.
+   * No Supervisor call here. The proxy's own session is _ensureProxySession()'s job,
+   * once this has picked the entry.
    *
    * Every failure throws a resolverError, and none of them is permanent: panel presence
    * is environment state with real transient windows, because the integration removes
@@ -1535,6 +1536,41 @@ class ScryptedCameraCard extends HTMLElement {
     // none, which would send every request one directory up. Measured in PLAN_F06 - do
     // not remove this as untidy.
     return new URL(path.endsWith('/') ? path : `${path}/`, location.origin).toString();
+  }
+
+  /**
+   * Opens this browser's session with the integration's proxy before connecting.
+   *
+   * Since koush/ha_scrypted #94 the proxy no longer carries the Scrypted token in its
+   * URL and needs a Home Assistant login instead. @scrypted/client's requests cannot
+   * carry Home Assistant's bearer token, so an authenticated call first sets an
+   * HttpOnly cookie the proxy accepts. The integration serves the module that does
+   * this, and keeps the cookie fresh for every part of the page that uses the proxy;
+   * importing it rather than copying it means one session per page, shared with the
+   * panel and the NVR cards.
+   *
+   * An integration from before #94 has no such module - the request reaches Scrypted
+   * and gets a 404 - and its proxy needs no session, so a failed import is not an
+   * error. A module that loads but cannot start a session is: the connect that follows
+   * would only be refused.
+   */
+  async _ensureProxySession(baseUrl) {
+    let session;
+    try {
+      session = await withTimeout(import(new URL('session.js', baseUrl).href), INGRESS_TIMEOUT);
+    } catch {
+      return;
+    }
+    if (!session) {
+      throw new Error(`Home Assistant did not serve the Scrypted proxy session within ${INGRESS_TIMEOUT / 1000}s`);
+    }
+    const starting = session.ensureSession(this._hass).then(() => true);
+    // A rejection that loses the race to the timeout has no one awaiting it.
+    starting.catch(() => {});
+    const started = await withTimeout(starting, INGRESS_TIMEOUT);
+    if (!started) {
+      throw new Error(`Home Assistant did not start a Scrypted proxy session within ${INGRESS_TIMEOUT / 1000}s`);
+    }
   }
 
   /**
