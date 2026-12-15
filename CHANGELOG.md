@@ -7,6 +7,20 @@ All notable changes to this card. Format per
 Entries are added once an implementation is verified — not when it is merely
 implemented. Version and date are filled in at release time.
 
+## [0.5.11] - 2026-12-15
+
+### Fixed
+
+- **The integration route works again with integrations whose proxy needs a Home Assistant
+  login.** koush/ha_scrypted #94, and the raphael1688dev fork from 1.0.7, stopped putting the
+  Scrypted token in the proxy's URL: the proxy is now keyed by config entry and accepts a Home
+  Assistant login or a short-lived session cookie, so the card's requests were refused with 401.
+  Before connecting, the card now loads the integration's `session.js`, which sets that cookie
+  over the authenticated Home Assistant connection and keeps it fresh, shared with the panel and
+  the NVR cards. Older integrations have no `session.js`; the card connects to them as before.
+  The integration's side is covered by its tests; the card's side has not yet been checked in a
+  running Home Assistant.
+
 ## [0.5.10] - 2026-11-10
 
 ### Fixed
