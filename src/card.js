@@ -11,7 +11,8 @@ const REFRESH_MARGIN = 15000;     // extend the RTC session this early
 // timeout of its own, and an add-on that is reachable but unresponsive never
 // rejects - so without these the card sits on a spinner forever and never reaches
 // _scheduleRetry(). Both numbers are reasoned, not measured; PLAN_F05
-// Verification 2 is what confirms or corrects them.
+// Verification 2 is what confirms or corrects them. The proxy session has its own
+// bound, PROXY_SESSION_TIMEOUT.
 // The ingress bound covers three hass.callWS round trips to the *local*
 // Supervisor, which should answer in well under a second. Anything past this is a
 // fault, not slowness, and a different fault from a slow add-on.
@@ -21,6 +22,20 @@ const INGRESS_TIMEOUT = 10000;
 // because a healthy but slow system would then retry forever and look broken to
 // its owner - on other people's hardware before ours.
 const CONNECT_TIMEOUT = 45000;
+// koush/ha_scrypted (since 2026-12-13) only lets a browser through its proxy with a
+// session cookie it issues on an authenticated POST to /api/scrypted_session: HttpOnly,
+// path /api/scrypted/, 15 minutes. Each POST issues a fresh session - the cookie's path
+// keeps it from ever being sent to that endpoint. 5 minutes is the refresh the
+// integration's own panel uses (session.js REFRESH_MS). A success younger than
+// PROXY_SESSION_REUSE is shared by every card's *refresh* instead of posting again (a
+// connect always posts, see requestProxySession()): worst case the cookie is 7.5 minutes
+// old when the next refresh runs, well inside 15. PROXY_SESSION_TIMEOUT bounds each
+// caller's wait and also how long one unanswered POST may block the others.
+// Internal to that integration and undocumented - see PLAN_BUG03.
+const PROXY_SESSION_API = 'scrypted_session';
+const PROXY_SESSION_REFRESH = 300000;
+const PROXY_SESSION_REUSE = 150000;
+const PROXY_SESSION_TIMEOUT = 10000;
 // Quiet period before a connection-relevant config edit is acted on. HA's visual
 // editor emits a config per keystroke and nothing in that contract says whether the
 // user is still typing, so this is the only thing separating "one reconnect when the
@@ -75,6 +90,9 @@ const INTERCOM_TIMEOUT = 10000;
 // it. The API's timeout is enforced inside Scrypted and cannot bound a peer that
 // never answers, so both calls still need withTimeout on top.
 const SNAPSHOT_TIMEOUT = 5000;
+// Shown when the browser refuses unmuted playback. Shared by _resumePlayback(), which
+// writes it, and _onMic(), which must not wipe it on success - see there.
+const SOUND_REFUSED = 'sound off - the browser refused to resume it, press speaker';
 // How often to ask for the decoded frame count while waiting for the first
 // picture. The watchdog polls the same stat every 5 s, which is far too coarse to
 // hand over the poster without a visible gap.
@@ -110,11 +128,9 @@ export const DESTINATIONS = ['local', 'remote', 'low-resolution'];
 // Not a config option and no longer an exported list: 0.4.0's `connection` key is gone,
 // because the card can read the one fact that decides this for itself.
 
-// What the integration names its panel: `frontend_url_path=f"{DOMAIN}_{key}"` with
-// DOMAIN = "scrypted", so the prefix is what identifies a candidate and the remainder
-// is the proxy's path key. That key was the entry's Scrypted token until the proxy
-// moved to config entry IDs (koush/ha_scrypted #94); it is now the entry ID,
-// lowercased in the panel path.
+// What the integration names its panel: `scrypted_<entry_id>` (entry id lowercased),
+// so the prefix is what identifies a candidate and the remainder is the config entry id
+// the proxy is keyed by.
 const PANEL_PREFIX = 'scrypted_';
 
 // Which add-on the card talks to when `source` names none. Not a guess: measured across
@@ -317,16 +333,61 @@ const isRefusal = (err) => !!err && err.code === 'unauthorized';
  * a camera that dropped: they are counted separately and only they are bounded, because
  * a missing integration and a lost stream have nothing to do with each other. The mark
  * rides on the error rather than on a card field so that no path has to remember to
- * clear it, and none of these failures is permanent - see _latchResolver().
+ * clear it, and none of these failures is permanent - see _latchOutage().
  */
 const resolverError = (message) => Object.assign(new Error(message), { resolver: true });
 const isResolverFailure = (err) => !!err && err.resolver === true;
 
+/**
+ * A login that was refused rather than one that failed. Retrying it cannot succeed until
+ * a person changes something, and on the integration route every attempt is worse than
+ * useless: Home Assistant's ban middleware counts each 401 its views raise as a wrong
+ * login against the browser's IP and bans it for all of Home Assistant at the threshold.
+ * Two sources: @scrypted/client's fetcher throws `http response statusCode <n>` for any
+ * non-2xx, and _openProxySession() marks Home Assistant's own refusal with authRejection().
+ */
+const authRejection = (status, message) =>
+  Object.assign(new Error(message), { authRejected: true, status });
+const isAuthRejection = (err) => !!err && (err.authRejected === true
+  || /\bstatusCode 40[13]\b/.test(String(err.message || '')));
+const rejectedStatus = (err) => err.status
+  || Number((/\bstatusCode (40[13])\b/.exec(String(err.message || '')) || [])[1]);
+
+/**
+ * One proxy-session POST per window, not one per card - the integration's own session.js
+ * coordinates the same way. Concurrent callers share the request in flight; a caller that
+ * passes maxAge > 0 also accepts a success younger than that. maxAge 0 (a fresh connect)
+ * always posts or joins a post in flight, never reuses: Home Assistant restarts wipe the
+ * sessions, and a connect is exactly what follows a restart. Resolves 'opened' or
+ * 'reused'; rejects with hass.callApi()'s plain object. Its rejection is always handled
+ * here, so a caller that abandons it via withTimeout leaves no unhandled rejection.
+ *
+ * The shared slot is released after PROXY_SESSION_TIMEOUT even if the POST never answers:
+ * hass.callApi() has no timeout of its own, and a POST hung on a dead keep-alive socket
+ * (a wall tablet after a Wi-Fi roam) would otherwise hold every card of the window on it
+ * until the OS gives up on the connection. The next caller then posts afresh.
+ */
+let proxySessionCall = null;
+let proxySessionAt = 0;
+const requestProxySession = (hass, maxAge) => {
+  if (maxAge > 0 && Date.now() - proxySessionAt < maxAge) return Promise.resolve('reused');
+  if (!proxySessionCall) {
+    const call = hass.callApi('POST', PROXY_SESSION_API)
+      .then(() => { proxySessionAt = Date.now(); return 'opened'; });
+    proxySessionCall = call;
+    const release = () => { if (proxySessionCall === call) proxySessionCall = null; };
+    call.then(release, release);
+    setTimeout(release, PROXY_SESSION_TIMEOUT);
+  }
+  return proxySessionCall;
+};
+
 /** A dead RPC peer swallows calls without ever rejecting, which would hang recovery. */
-export const withTimeout = (promise, ms) => Promise.race([
-  promise,
-  new Promise((resolve) => setTimeout(resolve, ms)),
-]);
+export const withTimeout = (promise, ms) => {
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, ms); });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+};
 
 class ScryptedCameraCard extends HTMLElement {
   static getStubConfig() {
@@ -387,6 +448,11 @@ class ScryptedCameraCard extends HTMLElement {
     // the config option would make `autoplay: false` mean "never self-heal" and
     // leave the play button dead after an add-on restart.
     this._wantStream = false;
+    // Talk turned the speaker on, so ending talk turns it off again. Recorded at the press,
+    // never re-derived from the config: HA's editor calls setConfig() on every keystroke, and
+    // an option toggled mid-talk must not strand the speaker on. Cleared by _onSpeaker(),
+    // because a speaker press during talk hands the speaker back to the user.
+    this._talkUnmuted = false;
     this._connecting = false;
     // Attempt generation. The two bounds in _start() abandon rather than cancel,
     // so work from a superseded attempt can still be in flight and land later;
@@ -425,7 +491,20 @@ class ScryptedCameraCard extends HTMLElement {
     // the ring" in PLAN_F11.
     this._tally_ = new Map();
     this._debugTimer = null;
-    this._onVisibility = () => this._syncPlayback();
+    // Timers stall while a phone sleeps, so the proxy session may have lapsed by the time
+    // the dashboard is visible again. Refreshed for what the held client may open next
+    // (cluster sockets, engine.io reconnects) - not awaited: resuming playback itself is
+    // _video.play() and sends nothing through the proxy, and a reconnect via _start()
+    // opens a session of its own. Shared between the cards of the window; a failure is
+    // only traced - the next connect opens a fresh one and latches on a refusal.
+    this._onVisibility = () => {
+      if (document.visibilityState === 'visible' && this._client
+        && this._route === 'integration') {
+        this._openProxySession(PROXY_SESSION_REUSE, true)
+          .catch((err) => this._trace(`proxy session refresh failed: ${err.message || err}`));
+      }
+      this._syncPlayback();
+    };
     this._onOnline = () => this._onNetworkBack();
     this._onFullscreenChange = () => this._syncFullscreen();
   }
@@ -435,7 +514,7 @@ class ScryptedCameraCard extends HTMLElement {
       throw new Error('scrypted-camera-card: "device" (Scrypted id or name) is required');
     }
     const first = !this._config;
-    this._config = { autoplay: false, aspect_ratio: '16 / 9', ...config };
+    this._config = { autoplay: false, aspect_ratio: '16 / 9', unmute_on_talk: false, ...config };
     // The one name the card is given, read by whichever route _pickRoute() takes: an
     // integration entry's Name, or an add-on slug. `addon` from 0.4.0 and earlier is *not*
     // accepted as an alias - a deliberate break, announced in the CHANGELOG, so there is
@@ -961,7 +1040,10 @@ class ScryptedCameraCard extends HTMLElement {
       // withTimeout resolves undefined instead of rejecting, so this is not
       // paranoia: without it, undefined goes into the next RPC call against a peer
       // that just proved it is not answering, and that call can hang unbounded.
-      if (!mo) return;
+      // The other two: a newer poster request or a device change has made this result
+      // useless, so the second RPC is skipped. The gen check before _setPoster below
+      // stays the authority.
+      if (!mo || gen !== this._posterGen || device !== this._device) return;
       const buffer = await withTimeout(
         this._client.mediaManager.convertMediaObjectToBuffer(mo, 'image/jpeg'),
         SNAPSHOT_TIMEOUT,
@@ -1138,6 +1220,11 @@ class ScryptedCameraCard extends HTMLElement {
         // failures that follow one another are allowed to reach the bound. The fallback
         // counts as worked - the card has a base URL and is about to connect.
         this._resolverFailures = 0;
+        // After the counter reset, so a resolve that worked still ends the resolver run
+        // when the session fails. Only when the proxy is what we connect to - a
+        // fallen-back card is on ingress now and has its own session machinery. Before
+        // connectScryptedClient(), so the cookie exists when /login goes out.
+        if (this._route === 'integration') await this._openProxySession();
       } else {
         baseUrl = await withTimeout(this._ingressBaseUrl(gen), INGRESS_TIMEOUT);
         // Inside the ingress branch, not shared: the sentence names the ingress session
@@ -1149,8 +1236,6 @@ class ScryptedCameraCard extends HTMLElement {
           );
         }
       }
-      // After the fallback above _route reads 'ingress', and the add-on needs no session.
-      if (this._route === 'integration') await this._ensureProxySession(baseUrl);
       // Kept in a variable because withTimeout abandons rather than cancels: this
       // promise may still be connecting and hand back a live client afterwards.
       const connect = connectScryptedClient({
@@ -1193,6 +1278,14 @@ class ScryptedCameraCard extends HTMLElement {
       }
       this._client = client;
       this._clientDead = false;
+      // Registered only once a client exists: a card that latched or failed before this
+      // point must not keep posting for the life of the page. Cleared by _dropClient()
+      // with the client. The gen guard is the ingress keepalive's, for the same reason.
+      if (this._route === 'integration' && gen === this._connectGen) {
+        this._sessionEvery(PROXY_SESSION_REFRESH, () => this._openProxySession(
+          PROXY_SESSION_REUSE, true,
+        ).catch((err) => this._trace(`proxy session refresh failed: ${err.message || err}`)));
+      }
       // The RPC connection dying (add-on restart, expired ingress session,
       // dropped websocket) leaves the peer connection looking fine, so this is
       // the only place that failure surfaces.
@@ -1278,6 +1371,21 @@ class ScryptedCameraCard extends HTMLElement {
           + ' - this needs an administrator account');
         return;
       }
+      // Refused, not failed - see isAuthRejection(). The loop this replaces is what got
+      // browsers IP-banned by Home Assistant when koush/ha_scrypted started requiring a
+      // session (PLAN_BUG03), and what kept a non-admin ingress card at one 403 every
+      // 30 s after Home Assistant 2026.10. Pressing play still tries again - a person
+      // asking, not a loop. A refusal by Home Assistant itself says so; only a refused
+      // /login is attributed to Scrypted.
+      if (isAuthRejection(err)) {
+        console.warn('[scrypted-card] login refused', err);
+        const what = err.authRejected
+          ? String(err.message)
+          : `Scrypted login refused (HTTP ${rejectedStatus(err) || '401/403'})`
+            + ` on the ${this._route || 'unknown'} route`;
+        this._latchOutage(`${what} - not retried automatically. Press play to try again`);
+        return;
+      }
       // The only place the latch is read, and it gates the *scheduling* of the next
       // attempt - never the entry to _start(). Gating entry is how the card ends up
       // stranded: _start() returns before doing anything, so nothing recomputes the
@@ -1288,7 +1396,7 @@ class ScryptedCameraCard extends HTMLElement {
         // number means the same thing here - this many failures in a row is when the
         // card stops being optimistic.
         if (this._resolverLatched()) {
-          this._latchResolver(String(err.message || err));
+          this._latchOutage(String(err.message || err));
           return;
         }
       }
@@ -1348,7 +1456,7 @@ class ScryptedCameraCard extends HTMLElement {
    * Marked as a resolver failure even though it ends on the ingress side. That keeps the
    * bound reachable: without the mark this path would retry every 30 s for the life of
    * the page, which is the storm _start()'s refusal branch exists to prevent, and it
-   * would also leave _latchResolver() as machinery nothing can reach.
+   * would also leave _latchOutage() as machinery nothing can reach.
    */
   async _ingressFallback(gen, proxyErr) {
     const both = (why) => resolverError(
@@ -1468,12 +1576,14 @@ class ScryptedCameraCard extends HTMLElement {
    * proxy authenticates server-side and answers /login with the same fields
    * @scrypted/client validates, so connectScryptedClient() cannot tell the two apart.
    *
-   * No Supervisor call here. The proxy's own session is _ensureProxySession()'s job,
-   * once this has picked the entry.
+   * No Supervisor call here. The proxy does need a session of ours since
+   * koush/ha_scrypted 2026-12-13 - an HttpOnly cookie, not the ingress machinery:
+   * _openProxySession() opens it in _start() and the keepalive registered after connect
+   * refreshes it. Resolving the base URL itself stays free of network calls.
    *
    * Every failure throws a resolverError, and none of them is permanent: panel presence
    * is environment state with real transient windows, because the integration removes
-   * its panel while an entry reloads and adds it back with a freshly retrieved token.
+   * its panel while an entry reloads and adds it back.
    * The bound lives in _start()'s catch and the way back in _rearmResolver().
    */
   _proxyBaseUrl() {
@@ -1523,10 +1633,10 @@ class ScryptedCameraCard extends HTMLElement {
 
     const panel = matched[0];
     // Prefer the path the integration publishes over deriving one: __init__.py sets
-    // config._panel_custom.module_url to f"/api/{DOMAIN}/{token}/entrypoint.js", so
-    // taking it stops the card depending on the token being the remainder of url_path.
-    // The derivation is the fallback and is verified against
-    // frontend_url_path=f"{DOMAIN}_{token}", so neither source is a guess.
+    // config._panel_custom.module_url to /api/scrypted/<entry_id>/entrypoint.js, with the
+    // entry id lowercased, so taking it stops the card depending on how that path is
+    // built. The derivation is the fallback and is verified against the panel's
+    // url_path, scrypted_<entry_id>, so neither source is a guess.
     const moduleUrl = panel.config?._panel_custom?.module_url;
     const path = moduleUrl
       ? moduleUrl.replace(/entrypoint\.js$/, '')
@@ -1539,38 +1649,47 @@ class ScryptedCameraCard extends HTMLElement {
   }
 
   /**
-   * Opens this browser's session with the integration's proxy before connecting.
+   * Opens or refreshes this browser's session with the koush/ha_scrypted proxy. Must run
+   * before anything on the integration route touches the proxy: without the cookie every
+   * request is a 401, and Home Assistant counts each one as a wrong login.
    *
-   * Since koush/ha_scrypted #94 the proxy no longer carries the Scrypted token in its
-   * URL and needs a Home Assistant login instead. @scrypted/client's requests cannot
-   * carry Home Assistant's bearer token, so an authenticated call first sets an
-   * HttpOnly cookie the proxy accepts. The integration serves the module that does
-   * this, and keeps the cookie fresh for every part of the page that uses the proxy;
-   * importing it rather than copying it means one session per page, shared with the
-   * panel and the NVR cards.
-   *
-   * An integration from before #94 has no such module - the request reaches Scrypted
-   * and gets a 404 - and its proxy needs no session, so a failed import is not an
-   * error. A module that loads but cannot start a session is: the connect that follows
-   * would only be refused.
+   * A 404 means an integration older than the session endpoint, whose proxy needs no
+   * session - tolerated. 401/403 is Home Assistant refusing (most likely an IP that is
+   * already banned) and is marked, so _start() latches instead of looping. Anything else
+   * is a fault and retries. `quiet` is the refresh path: it repeats on a timer, so its
+   * outcomes go to _tally(), never to _trace() - one name each, so the overlay tells a
+   * refresh that posted or joined a POST in flight (proxySession), a recent success
+   * reused (proxySessionReused) and a missing endpoint (proxySessionMissing) apart.
+   * Failures are traced by the caller.
    */
-  async _ensureProxySession(baseUrl) {
-    let session;
+  async _openProxySession(maxAge = 0, quiet = false) {
+    let outcome;
     try {
-      session = await withTimeout(import(new URL('session.js', baseUrl).href), INGRESS_TIMEOUT);
-    } catch {
+      outcome = await withTimeout(requestProxySession(this._hass, maxAge),
+        PROXY_SESSION_TIMEOUT);
+    } catch (err) {
+      const code = err && err.status_code;
+      if (code === 404) {
+        if (quiet) this._tally('proxySessionMissing');
+        else this._trace('proxy session: no endpoint (ha_scrypted before 2026-12-13)');
+        return;
+      }
+      if (code === 401 || code === 403) {
+        throw authRejection(code,
+          `Home Assistant refused the Scrypted proxy session (HTTP ${code})`);
+      }
+      throw new Error(`the Scrypted proxy session could not be opened (${
+        (err && (err.error || err.message)) || String(err)})`);
+    }
+    if (!outcome) {
+      throw new Error(`Home Assistant did not answer within ${PROXY_SESSION_TIMEOUT / 1000}s`
+        + ' while opening the Scrypted proxy session');
+    }
+    if (quiet) {
+      this._tally(outcome === 'opened' ? 'proxySession' : 'proxySessionReused');
       return;
     }
-    if (!session) {
-      throw new Error(`Home Assistant did not serve the Scrypted proxy session within ${INGRESS_TIMEOUT / 1000}s`);
-    }
-    const starting = session.ensureSession(this._hass).then(() => true);
-    // A rejection that loses the race to the timeout has no one awaiting it.
-    starting.catch(() => {});
-    const started = await withTimeout(starting, INGRESS_TIMEOUT);
-    if (!started) {
-      throw new Error(`Home Assistant did not start a Scrypted proxy session within ${INGRESS_TIMEOUT / 1000}s`);
-    }
+    this._trace(`proxy session: ${outcome}`);
   }
 
   /**
@@ -1617,9 +1736,9 @@ class ScryptedCameraCard extends HTMLElement {
     this._panelsSeen = panels;
     // url_path *and* title, not the paths alone. The ambiguity failures are *about*
     // panel.title: a user told to rename the integration entry does so, the entry
-    // reloads, and if the path token turns out to be stable - rotation is an inference,
-    // not a measurement - a url_path-only signature would not change. The card would
-    // stay latched after the user performed exactly the fix it asked for.
+    // reloads, and since the path is the entry id - stable by construction - a
+    // url_path-only signature would not change. The card would stay latched after the
+    // user performed exactly the fix it asked for.
     const sig = JSON.stringify(this._scryptedPanels().map((p) => [p.url_path, p.title]).sort());
     if (sig === this._panelSig) return;
     this._panelSig = sig;
@@ -1672,6 +1791,8 @@ class ScryptedCameraCard extends HTMLElement {
 
     const session = new BrowserSession({
       onTrack: (event) => {
+        // Tracks from a superseded session must not reach the card's <video>.
+        if (this._session !== session) return;
         // Do not trust event.streams here. The plugin adds the video and audio
         // transceivers as two independent werift tracks with no `streams` option
         // (ffmpeg-to-wrtc.ts, addTrack), so there is no shared msid: a track can
@@ -1700,12 +1821,32 @@ class ScryptedCameraCard extends HTMLElement {
     this._syncPoster();
 
     try {
-      this._control = await this._openControl(session);
+      const control = await this._openControl(session);
+      if (this._session !== session) {
+        // Superseded while the camera negotiated: stop, recover, teardown or reconfigure
+        // ran meanwhile and owns what happens next - so no retry from here, and nothing
+        // on screen may change. The camera already set its session up, though, and this
+        // is the only handle that can end it. Not awaited: nothing waits for it, and
+        // _start() would hold _connecting for as long as a dead peer takes to not answer.
+        // The try is for the same reason as in _stop(): a dead RPC proxy can throw
+        // synchronously, before .catch attaches.
+        this._trace('play: superseded, ending late session');
+        if (control) {
+          try {
+            control.endSession().catch(() => {});
+          } catch (err) {
+            console.warn('[scrypted-card] ending a superseded session failed', err);
+          }
+        }
+        return;
+      }
+      this._control = control;
       this._scheduleRefresh();
       this._startWatchdog();
       this._watchFirstFrame();
       this._syncPlayback();
     } catch (err) {
+      if (this._session !== session) { this._trace('play: superseded, failure dropped'); return; }
       // _scheduleRetry() below writes both overlay layers itself, and the retry it
       // queues must not sit behind a session end nobody is waiting for.
       await this._stop({ resetOverlay: false, awaitEnd: false });
@@ -1764,12 +1905,17 @@ class ScryptedCameraCard extends HTMLElement {
     // checks *throw*. An early return would leave _play() with this._session assigned
     // but no control, no watchdog and no queued retry: a spinner nothing recovers from.
     // Throwing hands it to _play()'s catch, which is what feeds the retry machinery.
+    // The checks still throw for every failure; the only early return is for a
+    // superseded session (this._session !== session). That one is safe: _play() checks
+    // the same condition before touching any state, and whoever superseded the session
+    // owns the retry.
     // The signaling session is the one that used to be unbounded, and it was the whole
     // of BUG01: it is also the call the bound can only abandon, not cancel. The plugin
-    // may finish setting the session up afterwards and nothing will ever end it -
-    // _control was never assigned, so there is no handle to call endSession() on. _stop()
-    // closes the local peer connection, which is what makes the remote side fall away;
-    // the session itself lingers until Scrypted expires it.
+    // may finish setting the session up afterwards and, after a timeout, nothing will
+    // ever end it - _control was never assigned, so there is no handle to call
+    // endSession() on (a superseded session that does get its control is ended by
+    // _play() instead). _stop() closes the local peer connection, which is what makes
+    // the remote side fall away; the session itself lingers until Scrypted expires it.
     // Each failure names the phase it timed out in, because a bound that is too tight
     // for a slow network fails on hardware we never see and arrives as a bug report.
     if (!destination) {
@@ -1788,11 +1934,13 @@ class ScryptedCameraCard extends HTMLElement {
       this._device.getVideoStream({ destination }),
       STREAM_TIMEOUT,
     );
+    if (this._session !== session) return;
     if (!mo) throw new Error(`no "${destination}" stream from the camera`);
     const channel = await withTimeout(
       this._client.mediaManager.convertMediaObject(mo, RTC_SIGNALING_CHANNEL),
       STREAM_TIMEOUT,
     );
+    if (this._session !== session) return;
     if (!channel) throw new Error(`no signaling channel for the "${destination}" stream`);
     const control = await withTimeout(
       channel.startRTCSignalingSession(session),
@@ -1826,6 +1974,14 @@ class ScryptedCameraCard extends HTMLElement {
    */
   async _stop({ resetOverlay = true, awaitEnd = true } = {}) {
     this._trace(`stop: overlay=${resetOverlay ? 1 : 0}`);
+    // Release the microphone and invalidate a pending talk attempt first. close() does
+    // the same later, but only after the bounded endSession wait, and a permission
+    // grant arriving in between must not find a live attempt.
+    this._talkAttempt = null;
+    // Silences talk-turned-on sound now, not after the bounded wait for the session to end.
+    // The unconditional mute further down stays.
+    this._restoreSpeaker();
+    this._session?.cancelMicrophone();
     for (const clear of this._streamTimers.splice(0)) clear();
     this._clearTimer('_graceTimer');
     this._stableTimer = false;
@@ -1918,14 +2074,15 @@ class ScryptedCameraCard extends HTMLElement {
    * extend them or the stream dies without any error.
    */
   async _scheduleRefresh() {
-    if (!this._control) return;
-    const at = await this._control.getRefreshAt().catch(() => null);
-    if (!at) return;
+    const control = this._control;
+    if (!control) return;
+    const at = await control.getRefreshAt().catch(() => null);
+    if (!at || this._control !== control) return;
     const delay = Math.max(1000, at - Date.now() - REFRESH_MARGIN);
     this._after(delay, async () => {
-      if (!this._control) return;
-      await this._control.extendSession().catch(() => {});
-      this._scheduleRefresh();
+      if (this._control !== control) return;
+      await control.extendSession().catch(() => {});
+      if (this._control === control) this._scheduleRefresh();
     });
   }
 
@@ -1954,8 +2111,11 @@ class ScryptedCameraCard extends HTMLElement {
       // audio direction, and the camera must be able to play it back.
       this._mic.hidden = !(session.canTalk && this._intercom);
       // Every new stream starts muted, so a session that healed itself while the
-      // dashboard was unattended never comes back unexpectedly loud.
-      this._video.muted = true;
+      // dashboard was unattended never comes back unexpectedly loud. Not while talk is
+      // what turned the speaker on: that sound is part of the answer in progress, and a
+      // heal mid-sentence must not cut it off. Sound the user set themselves keeps the
+      // old rule, so with `unmute_on_talk` off this is 0.5.7.
+      if (!this._talkUnmuted) this._video.muted = true;
       this._syncSpeaker();
       this._speaker.hidden = !session.canListen;
       this._clearTimer('_graceTimer');
@@ -2030,11 +2190,9 @@ class ScryptedCameraCard extends HTMLElement {
       }, WATCHDOG_STALL);
     };
     arm();
-    // One cleanup entry, not one per re-arm, which is why this does not go through
-    // _after(): a card that stays hidden re-arms every WATCHDOG_STALL for as long as
-    // it stays hidden, and _after() would push a cancel into _streamTimers each time -
-    // an array growing without bound for the life of the stream. Closing over the
-    // handle keeps a single entry pointing at whichever timer is current.
+    // Re-arms replace the deadline in place, so one cleanup entry closing over
+    // `deadline` always cancels whichever timer is current. One entry per re-arm, which
+    // _after() would add, is not needed - that is why this does not go through it.
     this._streamTimers.push(() => clearTimeout(deadline));
     const id = setInterval(async () => {
       if (this._session !== session) { clearInterval(id); return; }
@@ -2178,9 +2336,12 @@ class ScryptedCameraCard extends HTMLElement {
    *
    * Three writes, and none of them is optional: _scheduleRetry() is what paints this
    * state today, so declining to arm its timer declines all of it.
+   *
+   * Also used for a refused login (isAuthRejection), which has the same property: a
+   * fourth attempt will not succeed where three did not.
    */
-  _latchResolver(reason) {
-    this._trace(`resolver latched: ${reason}`);
+  _latchOutage(reason) {
+    this._trace(`latched: ${reason}`);
     this._outageReason = String(reason);
     // Without this the card can end up silent. _syncStatus() returns without writing
     // while `_outageFromLive && !_escalated`, and _escalated is otherwise set only by
@@ -2294,8 +2455,14 @@ class ScryptedCameraCard extends HTMLElement {
     // Talkback must not survive going off screen: the camera's channel is
     // exclusive, and an invisible card holding it is invisible breakage.
     // _stopTalkback issues its own setPlayback; nothing else here does.
-    if (!on && this._session && this._session.micEnabled) {
+    if (!on && this._session?.micEnabled) {
       this._stopTalkback();
+    } else if (!on && this._talkAttempt) {
+      // Permission pending. No audio has reached the plugin yet.
+      this._talkAttempt = null;
+      this._session.cancelMicrophone();
+      this._syncMic(false);
+      this._restoreSpeaker();
     }
     // Deliberately no setPlayback while the microphone is off. The plugin's
     // setPlaybackInternal ignores the `video` flag entirely, so such a call
@@ -2349,12 +2516,13 @@ class ScryptedCameraCard extends HTMLElement {
       if (this._video.muted) return; // refused for some other reason
       this._video.muted = true;
       this._syncSpeaker();
-      this._status('sound off - the browser refused to resume it, press speaker');
+      this._status(SOUND_REFUSED);
       await this._video.play().catch(() => {});
     }
   }
 
   _onSpeaker() {
+    this._talkUnmuted = false;
     this._video.muted = !this._video.muted;
     this._syncSpeaker();
     if (!this._video.muted) this._resumePlayback();
@@ -2426,6 +2594,20 @@ class ScryptedCameraCard extends HTMLElement {
   }
 
   /**
+   * Undoes what talk did to the speaker, and nothing else: only when talk was what turned
+   * it on, and only if it is still on. Called by _stopTalkback(), by _onMic()'s two
+   * failure branches, by _syncPlayback()'s pending-prompt branch and by _stop(). A
+   * superseded talk attempt does not call it: whatever superseded it already did.
+   */
+  _restoreSpeaker() {
+    if (!this._talkUnmuted) return;
+    this._talkUnmuted = false;
+    if (this._video.muted) return;
+    this._video.muted = true;
+    this._syncSpeaker();
+  }
+
+  /**
    * The speaker reads its state back off the video element; talkback has no such
    * element to ask, and session.micEnabled is the wrong thing to read - every caller
    * that turns talkback off runs while it still says true, or with the session
@@ -2486,7 +2668,7 @@ class ScryptedCameraCard extends HTMLElement {
    * the call never settles.
    */
   async _onMic() {
-    if (!this._session || !this._control) return;
+    if (!this._session || !this._control || !this._isVisible()) return;
     const session = this._session;
     const control = this._control;
 
@@ -2495,26 +2677,60 @@ class ScryptedCameraCard extends HTMLElement {
       return;
     }
 
+    if (this._talkAttempt) return;
+    const attempt = this._talkAttempt = {};
+    const current = () => this._talkAttempt === attempt
+      && this._session === session && this._control === control;
+    // Talk is how a visitor gets answered, and answering without hearing them is half
+    // an answer (issue #1). Opt-in, because speaker and microphone open together can
+    // feed back on a wall tablet. Synchronous on purpose: this is still the click's user
+    // activation, which is what lets an unmuted play() through the autoplay policy -
+    // after the permission prompt or setPlayback it would be gone.
+    if (this._config.unmute_on_talk === true && this._video.muted && !this._speaker.hidden) {
+      this._video.muted = false;
+      this._talkUnmuted = true;
+      this._syncSpeaker();
+      this._resumePlayback();
+    }
     // Before either call, not just before the slow one: setMicrophone() can sit on a
     // permission prompt of its own, and both are inside the window where the button
     // would otherwise look untouched. Still the off icon - talkback is not on yet.
     this._syncMic(false, true);
     try {
-      await session.setMicrophone(true);
+      const enabled = await session.setMicrophone(true);
+      // A superseded attempt (stop, recover, hide, _stopTalkback, or a newer stream)
+      // must not touch the button or the status line. Whatever superseded it already
+      // reset the button - _stop(), _stopTalkback() and _syncPlayback()'s hidden-card
+      // branch all call _syncMic(false) - and acting here would write into the newer
+      // session's UI.
+      if (!current()) return;
+      if (!enabled || !this._isVisible()) {
+        session.cancelMicrophone();
+        this._syncMic(false);
+        this._restoreSpeaker();
+        return;
+      }
       const started = await withTimeout(
         control.setPlayback({ audio: true, video: this._isVisible() }).then(() => true),
         INTERCOM_TIMEOUT,
       );
+      if (!current()) return;
       if (!started) throw new Error('camera did not start talkback');
-      // Stream was replaced meanwhile. The pulse is already gone without this path
-      // touching the button: _play() refuses to build a session while one is set, so
-      // the replacement went through _stop(), which resets the talk button.
-      if (this._session !== session) return;
       this._syncMic(true);
-      this._status('');
+      // Keep the refusal visible: _resumePlayback() may have written it at the press, and
+      // a blank status would leave a muted speaker with no explanation.
+      this._status(this._talkUnmuted && this._video.muted ? SOUND_REFUSED : '');
     } catch (err) {
-      await this._stopTalkback();
+      if (!current()) return;
+      // Before a track is attached, setPlayback would wait for audio indefinitely.
       this._status(`talkback: ${err.message || err}`);
+      if (session.micEnabled) await this._stopTalkback();
+      else {
+        this._syncMic(false);
+        this._restoreSpeaker();
+      }
+    } finally {
+      if (current()) this._talkAttempt = null;
     }
   }
 
@@ -2523,9 +2739,11 @@ class ScryptedCameraCard extends HTMLElement {
    * has to run on every path that ends talking - not just the button.
    */
   async _stopTalkback() {
+    this._talkAttempt = null;
     const session = this._session;
     const control = this._control;
     this._syncMic(false);
+    this._restoreSpeaker();
     if (session) await session.setMicrophone(false).catch(() => {});
     if (!control) return;
     await withTimeout(
@@ -2570,8 +2788,14 @@ class ScryptedCameraCard extends HTMLElement {
 
   // Stream-scoped: cleared on every stop, including a recovery restart.
   _after(delay, fn) {
-    const id = setTimeout(fn, delay);
-    this._streamTimers.push(() => clearTimeout(id));
+    const cancel = () => clearTimeout(id);
+    const id = setTimeout(() => {
+      const index = this._streamTimers.indexOf(cancel);
+      if (index < 0) return;
+      this._streamTimers.splice(index, 1);
+      fn();
+    }, delay);
+    this._streamTimers.push(cancel);
   }
 
   _every(delay, fn) {

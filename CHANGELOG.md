@@ -7,6 +7,44 @@ All notable changes to this card. Format per
 Entries are added once an implementation is verified — not when it is merely
 implemented. Version and date are filled in at release time.
 
+## [Unreleased]
+
+Merges upstream [digaus/scrypted-camera-card](https://github.com/digaus/scrypted-camera-card)
+0.5.6, 0.5.7 and 0.6.0 into this fork. Upstream numbered its releases independently, so its
+0.5.6 and 0.5.7 are not this fork's versions of the same name. Fullscreen, `fit` and
+`stop_when_hidden` are kept.
+
+### Added
+
+- **New option `unmute_on_talk`: talk can turn the camera's sound on** (upstream 0.6.0). With
+  it set, also in the visual editor as "Turn sound on while talking", pressing talk turns the
+  sound on and ending talk turns it off again, so answering a visitor takes one button. If the
+  sound was already on, it stays on. Off by default.
+
+### Fixed
+
+- **Talkback no longer leaves the microphone on** (upstream 0.5.7). Pressing talk twice while
+  the browser was asking for microphone permission started two recordings and stopped only
+  one; a permission granted after the stream stopped, or while the card was off screen, no
+  longer starts the microphone or the camera's intercom.
+- **Stopping a stream while it is still connecting really stops it** (upstream 0.5.7), and a
+  negotiation that fails late no longer tears down the stream started after it. A denied
+  microphone permission no longer disturbs the next talk press.
+- **The integration's proxy session is opened by the card itself before every connect**
+  (upstream 0.5.6), replacing 0.5.11's import of the integration's `session.js`. A connect
+  always asks for a fresh session, so a card reconnecting after Home Assistant restarted
+  gets one at once, and it is refreshed every 5 minutes and when the page becomes visible.
+- **A refused login stops instead of retrying** (upstream 0.5.6). A login refused with HTTP
+  401 or 403 even with a fresh session now shows a message; pressing play tries again. A
+  restart does not trigger it: until the integration is back the endpoints answer 404 or
+  not at all, which still retries.
+
+### Changed
+
+- **While the browser is asking for microphone permission, further presses of the talk
+  button are ignored** (upstream 0.5.7), and scrolling the card off screen or switching tabs
+  cancels that talk attempt.
+
 ## [0.5.11] - 2026-12-15
 
 ### Fixed

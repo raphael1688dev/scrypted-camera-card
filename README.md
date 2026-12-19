@@ -101,9 +101,11 @@ the file.
    **integration** route it is the proxy path the `koush/ha_scrypted` integration publishes
    on its sidebar panel, re-read on every connect. Integrations with koush/ha_scrypted #94
    (in the raphael1688dev fork from 1.0.7) key that path by config entry and need a Home
-   Assistant login, so the card first loads the integration's `session.js` and lets it set
-   a short-lived HttpOnly session cookie over the authenticated HA connection. Older
-   integrations have no such module and key the path by the Scrypted token instead.
+   Assistant login, so before every connect the card asks Home Assistant, over its
+   authenticated connection, for a short-lived HttpOnly session cookie
+   (`POST /api/scrypted_session`), and refreshes it every 5 minutes and when the page
+   becomes visible again. Older integrations have no such endpoint (404) and key the path
+   by the Scrypted token instead.
 2. Connects `@scrypted/client` against that base URL. Both routes answer `/login` with an
    authorization without being given credentials — the add-on authenticates the ingress
    user, the proxy authenticates server-side — so no Scrypted credentials are needed either.
@@ -174,6 +176,7 @@ aspect_ratio: 16 / 9   # optional, shape of the card (not of the picture), any C
 fit: cover             # optional, cover (default, crop to fill) or contain - see below
 autoplay: false        # optional, default false - see below
 stop_when_hidden: true # optional, default true - stop the stream when the card leaves the screen
+# unmute_on_talk: true       # optional, default false - see below
 # debug: true                # optional - shows the card's internal state while it is
                              # not streaming, see below
 # destination: low-resolution  # optional, see below
@@ -229,6 +232,13 @@ stream and its traffic end with it. Coming back shows the play button; an `autop
 card starts again by itself. Fullscreen does not count as leaving. Set it to `false` for
 the previous behaviour: playback is only paused off screen and the session stays open, so
 coming back is instant, at the cost of streaming for as long as the page stays open.
+
+**`unmute_on_talk`** makes the talk button answer, not just speak. Default `false`, which
+keeps talk and sound independent, as before. Set it to `true` and pressing talk also turns
+the camera's sound on, so you hear who you are talking to; ending talk turns it off again.
+If the sound was already on before talk, it stays on, and pressing the speaker button while
+talking hands the sound back to you. Leave it off on a device whose speaker its own
+microphone can hear, such as a wall tablet, where the two together can feed back.
 
 **`username` / `password`** are optional, apply to the **ingress** route only, and do two
 different things depending on why you set them.
