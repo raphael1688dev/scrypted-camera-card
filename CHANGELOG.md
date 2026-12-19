@@ -7,12 +7,13 @@ All notable changes to this card. Format per
 Entries are added once an implementation is verified — not when it is merely
 implemented. Version and date are filled in at release time.
 
-## [Unreleased]
+## [0.6.1] - 2026-12-19
 
 Merges upstream [digaus/scrypted-camera-card](https://github.com/digaus/scrypted-camera-card)
 0.5.6, 0.5.7 and 0.6.0 into this fork. Upstream numbered its releases independently, so its
 0.5.6 and 0.5.7 are not this fork's versions of the same name. Fullscreen, `fit` and
-`stop_when_hidden` are kept.
+`stop_when_hidden` are kept. Built and checked statically; not yet run in Home Assistant,
+so talkback in particular still needs a check there.
 
 ### Added
 
